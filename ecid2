@@ -1,0 +1,473 @@
+/*
+ * Cross-domain ECID sharing for the Adobe Experience Platform Web SDK (Alloy).
+ *
+ * What it does
+ *   When a visitor presses a link that goes to another site in OWNED_DOMAINS, this script adds
+ *   Adobe's standard `adobe_mc` parameter to that link, so the Web SDK on the destination site
+ *   adopts the same ECID. The browser then follows the link normally: nothing is intercepted,
+ *   so new tabs, ctrl/middle-click and "open in new tab" all carry the ECID too.
+ *
+ * How to deploy
+ *   Publish this same file on every site (Adobe Launch: a rule on "Library Loaded (Page Top)"
+ *   with a Custom Code action, language JavaScript, no conditions). When you launch a new
+ *   site, add its domain to OWNED_DOMAINS and republish.
+ *
+ * How to check it on a live page
+ *   In the browser console run:  localStorage.setItem('ecidShareDebug', '1')  and reload.
+ *   Then  __ecidShare.status()  shows the ECID in use and whether one was received.
+ */
+(function () {
+
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Configuration
+  // ---------------------------------------------------------------------------
+
+  // Sites that share one ECID. Subdomains are included automatically (www., member., ...).
+  var OWNED_DOMAINS = [
+    'express-scripts.com',
+    'evicore.com',
+    'safeguardrx.com',
+    'evernorth.com',
+    'mdlive.com',
+    'accredo.com'
+  ];
+
+  var ALLOY_INSTANCE = 'alloy';     // name of the Web SDK instance on the page
+  var CLEAN_LANDING_URL = true;     // remove adobe_mc from the address bar once it has been read
+  var EARLY_CLICK_WAIT_MS = 1000;   // longest a click is held if the ECID is not known yet
+  var DEBUG = false;                // console logging; can also be switched on per browser (see above)
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  var VERSION = '2.0.0';
+  var PARAM = 'adobe_mc';
+  var LINK_TTL_SECONDS = 300;                         // Adobe ignores an adobe_mc older than this
+  var SAMPLE_URL = 'https://ecid-share.invalid/';     // never requested; only passed to Alloy as text
+  var URL_PARTS = /^([^?#]*)(\??[^#]*)(#?[\s\S]*)$/;  // path, query, fragment
+  var REFRESH_DELAYS_MS = [1000, 3000, 8000, 20000];
+  var ALLOY_POLL_MS = 100;
+  var ALLOY_POLL_TRIES = 150;                         // up to 15 s for the Web SDK to appear
+
+  if (window.__ecidShare || typeof Promise !== 'function') return;
+
+  var debug = DEBUG;
+  try {
+    if (window.localStorage && window.localStorage.getItem('ecidShareDebug') === '1') debug = true;
+  } catch (e) { /* storage blocked: keep the default */ }
+
+  var identity = null;      // { raw, mcmid, orgId } taken from the Web SDK's own adobe_mc output
+  var refreshing = null;    // in-flight request to the Web SDK
+  var lastIssue = null;     // most recent reason the identity could not be read
+  var earlyGaveUp = false;  // set once a held click timed out, so no later click is held
+  var decoratedCount = 0;
+  var alloyFound = false;
+
+  function log() {
+    if (debug && window.console) console.log.apply(console, ['[ECID SHARE]'].concat([].slice.call(arguments)));
+  }
+
+  function warn() {
+    if (debug && window.console) console.warn.apply(console, ['[ECID SHARE]'].concat([].slice.call(arguments)));
+  }
+
+  function getAlloy() {
+    return typeof window[ALLOY_INSTANCE] === 'function' ? window[ALLOY_INSTANCE] : null;
+  }
+
+  function nowSeconds() {
+    return Math.round(new Date().getTime() / 1000);
+  }
+
+  function safeDecode(value) {
+    try { return decodeURIComponent(value); } catch (e) { return value; }
+  }
+
+  // ----- Owned domains -------------------------------------------------------
+
+  var owned = [];
+  (function () {
+    for (var i = 0; i < OWNED_DOMAINS.length; i++) {
+      var d = String(OWNED_DOMAINS[i] || '').toLowerCase().replace(/^[\s.]+|[\s.]+$/g, '').replace(/^www\./, '');
+      if (d && owned.indexOf(d) === -1) owned.push(d);
+    }
+  })();
+
+  // Returns the OWNED_DOMAINS entry a hostname belongs to (longest match), or null.
+  function ownedEntry(hostname) {
+    var h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    var best = null;
+
+    for (var i = 0; i < owned.length; i++) {
+      var d = owned[i];
+      var matches = h === d || (h.length > d.length && h.slice(-(d.length + 1)) === '.' + d);
+      if (matches && (!best || d.length > best.length)) best = d;
+    }
+    return best;
+  }
+
+  var pageEntry = ownedEntry(window.location.hostname);
+
+  // True for an http(s) link to a different owned site. Links within the same site are left
+  // alone: its subdomains already share the ECID cookie.
+  function isShareTarget(href) {
+    var u;
+    try { u = new URL(href, window.location.href); } catch (e) { return false; }
+
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+
+    var entry = ownedEntry(u.hostname);
+    return !!entry && entry !== pageEntry;
+  }
+
+  // ----- adobe_mc parsing and building --------------------------------------
+
+  // Raw (still encoded) value of the last `name` parameter in a query string, or null.
+  function getParam(search, name) {
+    var query = String(search || '').replace(/^\?/, '');
+    if (!query) return null;
+
+    var parts = query.split('&');
+    var found = null;
+
+    for (var i = 0; i < parts.length; i++) {
+      var eq = parts[i].indexOf('=');
+      var key = eq === -1 ? parts[i] : parts[i].slice(0, eq);
+      if (key === name) found = eq === -1 ? '' : parts[i].slice(eq + 1);
+    }
+    return found;
+  }
+
+  // 'TS=1|MCMID=2|MCORGID=3' -> { TS: '1', MCMID: '2', MCORGID: '3' }
+  function parseFields(value) {
+    var out = {};
+    var pairs = String(value).split('|');
+
+    for (var i = 0; i < pairs.length; i++) {
+      var eq = pairs[i].indexOf('=');
+      if (eq > 0) out[pairs[i].slice(0, eq)] = safeDecode(pairs[i].slice(eq + 1));
+    }
+    return out;
+  }
+
+  // The adobe_mc this page was opened with, if any.
+  function readArrival() {
+    var raw = getParam(window.location.search, PARAM);
+    if (raw === null) return null;
+
+    var value = raw;
+    for (var i = 0; i < 5; i++) {
+      var next = safeDecode(value);
+      if (next === value) break;
+      value = next;
+    }
+
+    var fields = parseFields(value);
+    var ts = parseInt(fields.TS, 10);
+    var age = isNaN(ts) ? null : nowSeconds() - ts;
+
+    return {
+      mcmid: fields.MCMID || null,
+      orgId: fields.MCORGID || null,
+      ageSeconds: age,
+      fresh: age !== null && age <= LINK_TTL_SECONDS,
+      applied: null
+    };
+  }
+
+  var arrival = readArrival();
+
+  function arrivalUsable() {
+    return !!(arrival && identity && arrival.mcmid && arrival.fresh && arrival.orgId === identity.orgId);
+  }
+
+  // The ECID to hand on. A valid ECID received on this page wins, because the Web SDK is
+  // switching this visitor to it even if an older one is still cached for this page view.
+  function currentEcid() {
+    if (!identity) return null;
+    return arrivalUsable() ? arrival.mcmid : identity.mcmid;
+  }
+
+  // Fresh adobe_mc value in exactly the format the Web SDK produced, with the time updated.
+  function freshValue() {
+    return identity.raw
+      .replace(/(^|\|)TS=[^|]*/, '$1TS=' + nowSeconds())
+      .replace(/(^|\|)MCMID=[^|]*/, '$1MCMID=' + currentEcid());
+  }
+
+  // Adds (or replaces) adobe_mc. Every other part of the URL is kept exactly as it was.
+  function decorateUrl(href) {
+    var m = URL_PARTS.exec(String(href));
+    if (!m || !identity) return href;
+
+    var query = m[2].replace(/^\?/, '');
+    var kept = [];
+
+    if (query) {
+      var parts = query.split('&');
+      for (var i = 0; i < parts.length; i++) {
+        var eq = parts[i].indexOf('=');
+        var key = eq === -1 ? parts[i] : parts[i].slice(0, eq);
+        if (key !== PARAM) kept.push(parts[i]);
+      }
+    }
+
+    kept.push(PARAM + '=' + encodeURIComponent(freshValue()));
+    return m[1] + '?' + kept.join('&') + m[3];
+  }
+
+  // ----- Reading the identity from the Web SDK -------------------------------
+
+  function acceptIdentity(url) {
+    var parts = typeof url === 'string' ? URL_PARTS.exec(url) : null;
+    var value = parts ? getParam(parts[2], PARAM) : null;
+
+    if (value === null) {
+      lastIssue = 'The Web SDK returned no identity (consent not given yet, or Web SDK older than 2.11.0)';
+      return false;
+    }
+
+    var raw = safeDecode(value);
+    var fields = parseFields(raw);
+
+    if (!/^\d+$/.test(fields.TS || '') || !fields.MCMID) {
+      lastIssue = 'The Web SDK returned an adobe_mc value in an unexpected format';
+      return false;
+    }
+
+    var first = !identity;
+    identity = { raw: raw, mcmid: fields.MCMID, orgId: fields.MCORGID || '' };
+    lastIssue = null;
+
+    if (first) onFirstIdentity();
+    return true;
+  }
+
+  // Asks the Web SDK for the current identity. Resolves true/false; never rejects.
+  // Costs no network request once the Web SDK knows the ECID.
+  function refresh() {
+    if (refreshing) return refreshing;
+
+    var alloy = getAlloy();
+    if (!alloy) return Promise.resolve(false);
+
+    var call;
+    try {
+      call = alloy('appendIdentityToUrl', { url: SAMPLE_URL });
+    } catch (err) {
+      lastIssue = 'appendIdentityToUrl threw: ' + (err && err.message ? err.message : err);
+      return Promise.resolve(false);
+    }
+
+    refreshing = Promise.resolve(call).then(function (result) {
+      refreshing = null;
+      return acceptIdentity(result && result.url);
+    }, function (err) {
+      refreshing = null;
+      lastIssue = 'appendIdentityToUrl failed: ' + (err && err.message ? err.message : err);
+      return false;
+    });
+
+    return refreshing;
+  }
+
+  // ----- Landing page: report what was received, then tidy the address bar ---
+
+  function cleanLandingUrl() {
+    if (!CLEAN_LANDING_URL || !window.history || typeof window.history.replaceState !== 'function') return;
+    if (getParam(window.location.search, PARAM) === null) return;
+
+    var parts = window.location.search.replace(/^\?/, '').split('&');
+    var kept = [];
+
+    for (var i = 0; i < parts.length; i++) {
+      var eq = parts[i].indexOf('=');
+      var key = eq === -1 ? parts[i] : parts[i].slice(0, eq);
+      if (key !== PARAM) kept.push(parts[i]);
+    }
+
+    var url = window.location.pathname + (kept.length ? '?' + kept.join('&') : '') + window.location.hash;
+
+    try {
+      window.history.replaceState(window.history.state, document.title, url);
+    } catch (e) { /* leave the URL as it is */ }
+  }
+
+  function onFirstIdentity() {
+    log('Ready. ECID ' + identity.mcmid + ', org ' + identity.orgId + ', site ' + (pageEntry || '(not in OWNED_DOMAINS)'));
+
+    if (!arrival) return;
+
+    if (arrivalUsable()) {
+      arrival.applied = true;
+      log(arrival.mcmid === identity.mcmid
+        ? 'Received ECID ' + arrival.mcmid + ' from the previous site; this page is using it.'
+        : 'Received ECID ' + arrival.mcmid + ' from the previous site; replacing ' + identity.mcmid + '.');
+    } else {
+      arrival.applied = false;
+      warn('adobe_mc on this URL was not used: ' + (
+        !arrival.mcmid ? 'it could not be read'
+          : !arrival.fresh ? 'it is ' + arrival.ageSeconds + ' s old (limit ' + LINK_TTL_SECONDS + ' s)'
+            : 'its org ' + arrival.orgId + ' differs from this site\'s ' + identity.orgId));
+    }
+
+    // Safe now: the Web SDK copied the URL when it was configured, before it gave us an identity.
+    cleanLandingUrl();
+  }
+
+  // ----- Link handling -------------------------------------------------------
+
+  function isLink(node) {
+    return !!node && node.nodeType === 1 && (node.tagName === 'A' || node.tagName === 'AREA') &&
+      typeof node.href === 'string' && node.href !== '';
+  }
+
+  // Finds the link for an event, including links inside open shadow roots.
+  function findLink(event) {
+    var path = typeof event.composedPath === 'function' ? event.composedPath() : null;
+    var node;
+
+    if (path && path.length) {
+      for (var i = 0; i < path.length; i++) {
+        if (isLink(path[i])) return path[i];
+      }
+      return null;
+    }
+
+    node = event.target;
+    while (node && node !== document) {
+      if (isLink(node)) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  function decorateLink(link) {
+    var decorated = decorateUrl(link.href);
+    if (decorated !== link.href) {
+      link.href = decorated;
+      decoratedCount++;
+      log('Added ECID ' + currentEcid() + ' to link', link.href);
+    }
+  }
+
+  // The ECID is not known yet (first moments of a page view). Hold a plain same-tab click
+  // briefly; anything else is left to the browser untouched.
+  function holdEarlyClick(event, link) {
+    if (earlyGaveUp || event.defaultPrevented) return;
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+
+    var target = String(link.getAttribute('target') || '').toLowerCase();
+    if (target && target !== '_self') return;
+
+    var href = link.href;
+    var done = false;
+    var timer = null;
+
+    function go() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+
+      if (!identity) {
+        earlyGaveUp = true;
+        warn('ECID not available in time; opening the link without it.', lastIssue || '');
+      }
+      window.location.assign(identity ? decorateUrl(href) : href);
+    }
+
+    event.preventDefault();
+    timer = setTimeout(go, EARLY_CLICK_WAIT_MS);
+    refresh().then(go, go);
+  }
+
+  function onInteraction(event) {
+    try {
+      if (event.type === 'keydown' && event.key !== 'Enter' && event.keyCode !== 13) return;
+
+      var link = findLink(event);
+      if (!link || link.hasAttribute('download') || !isShareTarget(link.href)) return;
+
+      refresh();   // keeps the identity current; resolves before the click that follows a press
+
+      if (identity) {
+        decorateLink(link);
+      } else if (event.type === 'click' && getAlloy()) {
+        holdEarlyClick(event, link);
+      }
+    } catch (err) {
+      warn('Link handling failed; the link is left unchanged.', err && err.message ? err.message : err);
+    }
+  }
+
+  // ----- Start-up ------------------------------------------------------------
+
+  function waitForAlloy() {
+    var tries = 0;
+
+    (function poll() {
+      if (getAlloy()) {
+        alloyFound = true;
+        refresh();
+        for (var i = 0; i < REFRESH_DELAYS_MS.length; i++) setTimeout(refresh, REFRESH_DELAYS_MS[i]);
+      } else if (++tries <= ALLOY_POLL_TRIES) {
+        setTimeout(poll, ALLOY_POLL_MS);
+      } else {
+        lastIssue = 'Web SDK instance "' + ALLOY_INSTANCE + '" was not found on this page';
+        warn(lastIssue + '; links are left unchanged.');
+      }
+    })();
+  }
+
+  function init() {
+    // Pressing a link (mouse, touch, keyboard, middle-click, context menu) happens before the
+    // browser reads its address, so the ECID is in place however the link ends up being opened.
+    var types = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'contextmenu', 'auxclick', 'click'];
+
+    for (var i = 0; i < types.length; i++) {
+      document.addEventListener(types[i], onInteraction, types[i] === 'touchstart' ? { capture: true, passive: true } : true);
+    }
+
+    waitForAlloy();
+  }
+
+  window.__ecidShare = {
+    version: VERSION,
+
+    // For links your own JavaScript opens (window.location, window.open): returns the URL with
+    // the ECID added when it points to another owned site, otherwise returns it unchanged.
+    decorate: function (url) {
+      try {
+        return identity && isShareTarget(url) ? decorateUrl(new URL(url, window.location.href).href) : url;
+      } catch (e) {
+        return url;
+      }
+    },
+
+    status: function () {
+      return {
+        version: VERSION,
+        ready: !!identity,
+        ecid: currentEcid(),
+        orgId: identity ? identity.orgId : null,
+        site: pageEntry,
+        ownedDomains: owned.slice(),
+        webSdkFound: alloyFound,
+        linksDecorated: decoratedCount,
+        received: arrival ? { ecid: arrival.mcmid, ageSeconds: arrival.ageSeconds, applied: arrival.applied } : null,
+        issue: lastIssue
+      };
+    }
+  };
+
+  try {
+    init();
+  } catch (err) {
+    // Never let this helper break the host page.
+    warn('Initialization failed; ECID sharing is off on this page.', err && err.message ? err.message : err);
+  }
+
+})();
